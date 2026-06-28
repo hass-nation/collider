@@ -10,8 +10,34 @@ from pathlib import Path
 
 import pytest
 
+from collider.file_model.lockfile import LockedPackage, Lockfile
 from collider.utils import meson
 from test.common.common import Subcommand, run_subcommand
+
+
+def _write_wrapped_foo_project(sourcedir: Path) -> None:
+    """Create a project whose `dependency('foo')` is backed by a present local wrap."""
+    subprojects = sourcedir / 'subprojects'
+    subprojects.mkdir(parents=True)
+    (sourcedir / 'collider.json').write_text('{}')
+    (sourcedir / 'meson.build').write_text(
+        "project('p', 'c', version: '1.0.0', license: 'MIT')\nfoo_dep = dependency('foo')\n"
+    )
+    # The subproject directory already exists, so Meson resolves 'foo' locally (no download).
+    (subprojects / 'foo.wrap').write_text(
+        '[wrap-file]\n'
+        'directory = foo\n'
+        'source_url = https://example.invalid/foo.tar.gz\n'
+        'source_filename = foo.tar.gz\n'
+        f'source_hash = {"0" * 64}\n'
+        '\n[provide]\n'
+        'foo = foo_dep\n'
+    )
+    foo_dir = subprojects / 'foo'
+    foo_dir.mkdir()
+    (foo_dir / 'meson.build').write_text(
+        "project('foo', 'c', version: '1.2.3')\nfoo_dep = declare_dependency()\n"
+    )
 
 
 def test_setup_meson_unavailable_returns_ex_unavailable(tmp_path: Path, monkeypatch) -> None:
@@ -175,6 +201,151 @@ def test_preexisting_builddir_not_removed_on_failure(tmp_path: Path):
     )
     assert builddir.exists()
     assert sentinel.exists()
+
+
+def test_setup_forces_fallback_for_present_wraps(tmp_path: Path, capfd: pytest.CaptureFixture):
+    """Without a lock, collider forces all present wraps and warns about scoping."""
+    sourcedir = tmp_path / 'project'
+    _write_wrapped_foo_project(sourcedir)
+
+    assert (
+        run_subcommand(
+            Subcommand.SETUP,
+            ['--sourcedir', str(sourcedir), '--builddir', str(tmp_path / 'build')],
+            verbose=True,
+        )
+        == os.EX_OK
+    )
+
+    stdout, stderr = capfd.readouterr()
+    assert '--force-fallback-for=foo' in stderr
+    assert 'No collider.lock found' in stderr
+
+
+def test_setup_with_lock_scopes_force_to_managed_packages(
+    tmp_path: Path, capfd: pytest.CaptureFixture
+):
+    """With a lock, only managed packages are forced; an unmanaged wrap is left alone."""
+    sourcedir = tmp_path / 'project'
+    _write_wrapped_foo_project(sourcedir)
+    # bar is an unmanaged wrap (not in the lock); it must not be forced.
+    (sourcedir / 'subprojects' / 'bar.wrap').write_text(
+        '[wrap-file]\ndirectory = bar\nsource_url = https://example.invalid/bar.tar.gz\n'
+        f'source_filename = bar.tar.gz\nsource_hash = {"0" * 64}\n\n[provide]\nbar = bar_dep\n'
+    )
+    Lockfile(
+        dependencies={
+            'foo': LockedPackage(
+                version='1.2.3', wrap_hash='sha256:' + '0' * 64, origin='https://wrapdb.example/v2/'
+            )
+        },
+    ).save(sourcedir / Lockfile.get_filename())
+
+    assert (
+        run_subcommand(
+            Subcommand.SETUP,
+            ['--sourcedir', str(sourcedir), '--builddir', str(tmp_path / 'build')],
+            verbose=True,
+        )
+        == os.EX_OK
+    )
+
+    stdout, stderr = capfd.readouterr()
+    assert '--force-fallback-for=foo' in stderr
+    assert '--force-fallback-for=bar' not in stderr
+    assert 'foo,bar' not in stderr and 'bar,foo' not in stderr
+    assert 'No collider.lock found' not in stderr
+    # The unmanaged wrap is surfaced, not silently dropped.
+    assert 'not in collider.lock' in stderr and 'bar' in stderr
+
+
+def test_setup_empty_lock_surfaces_unscoped_wraps(tmp_path: Path, capfd: pytest.CaptureFixture):
+    """An empty/stale lock that omits a present wrap reports it instead of silently dropping it."""
+    sourcedir = tmp_path / 'project'
+    _write_wrapped_foo_project(sourcedir)
+    Lockfile().save(sourcedir / Lockfile.get_filename())
+
+    assert (
+        run_subcommand(
+            Subcommand.SETUP,
+            ['--sourcedir', str(sourcedir), '--builddir', str(tmp_path / 'build')],
+            verbose=True,
+        )
+        == os.EX_OK
+    )
+
+    stdout, stderr = capfd.readouterr()
+    assert '--force-fallback-for' not in stderr  # nothing forced under an empty lock
+    assert 'not in collider.lock' in stderr and 'foo' in stderr
+
+
+def test_setup_malformed_lock_errors(tmp_path: Path, capfd: pytest.CaptureFixture):
+    """A malformed collider.lock aborts setup before Meson runs."""
+    sourcedir = tmp_path / 'project'
+    sourcedir.mkdir()
+    (sourcedir / 'collider.json').write_text('{}')
+    (sourcedir / 'meson.build').write_text("project('p', 'c', version: '1.0.0', license: 'MIT')\n")
+    (sourcedir / 'collider.lock').write_text('{ not valid json', encoding='utf-8')
+
+    builddir = tmp_path / 'build'
+    assert (
+        run_subcommand(
+            Subcommand.SETUP,
+            ['--sourcedir', str(sourcedir), '--builddir', str(builddir)],
+        )
+        == os.EX_DATAERR
+    )
+
+    stdout, stderr = capfd.readouterr()
+    assert 'collider.lock is malformed' in stderr
+    assert not builddir.exists()
+
+
+def test_setup_defers_to_user_supplied_force_fallback(tmp_path: Path, capfd: pytest.CaptureFixture):
+    """A user --force-fallback-for takes over: collider must not inject its own (Meson last-wins)."""
+    sourcedir = tmp_path / 'project'
+    _write_wrapped_foo_project(sourcedir)
+
+    assert (
+        run_subcommand(
+            Subcommand.SETUP,
+            [
+                '--sourcedir',
+                str(sourcedir),
+                '--builddir',
+                str(tmp_path / 'build'),
+                '--',
+                '--force-fallback-for=bar',
+            ],
+            verbose=True,
+        )
+        == os.EX_OK
+    )
+
+    stdout, stderr = capfd.readouterr()
+    assert '--force-fallback-for=bar' in stderr
+    assert '--force-fallback-for=foo' not in stderr
+    assert 'collider will not force' in stderr
+
+
+def test_setup_no_wraps_injects_no_fallback_flag(
+    tmp_path: Path, meson_project: Path, capfd: pytest.CaptureFixture
+):
+    """Without any wraps, collider must not inject a --force-fallback-for flag."""
+    if meson_project.name == 'shared':
+        pytest.skip('shared project requires system libmd')
+
+    assert (
+        run_subcommand(
+            Subcommand.SETUP,
+            ['--sourcedir', str(meson_project), '--builddir', str(tmp_path / 'build')],
+            verbose=True,
+        )
+        == os.EX_OK
+    )
+
+    stdout, stderr = capfd.readouterr()
+    assert '--force-fallback-for' not in stderr
 
 
 def test_validate_failure_invalid_version(tmp_path: Path, capfd: pytest.CaptureFixture):
